@@ -71,6 +71,13 @@ try:  # AstrBot 以包的形式加载插件
     )
     from .trace_sync import count_traces, sync_traces
     from .trace_sync import read_synced_at as read_trace_synced_at
+    from .fallback_sync import count_characters as count_panel_chars
+    from .fallback_sync import sync_panel_data
+    from .fallback_sync import read_synced_at as read_panel_synced_at
+    from .lib_watch import check_updates as check_lib_updates
+    from .lib_watch import detail as lib_detail
+    from .lib_watch import summary as lib_summary
+    from .lib_watch import CHECK_DAYS as LIB_CHECK_DAYS
     from .panel_card import TEMPLATE_FILE, aiohttp as card_aiohttp
     from .panel_card import (
         build_card_html,
@@ -124,6 +131,13 @@ except ImportError:  # 以普通脚本方式被导入时
     )
     from trace_sync import count_traces, sync_traces
     from trace_sync import read_synced_at as read_trace_synced_at
+    from fallback_sync import count_characters as count_panel_chars
+    from fallback_sync import sync_panel_data
+    from fallback_sync import read_synced_at as read_panel_synced_at
+    from lib_watch import check_updates as check_lib_updates
+    from lib_watch import detail as lib_detail
+    from lib_watch import summary as lib_summary
+    from lib_watch import CHECK_DAYS as LIB_CHECK_DAYS
     from panel_card import TEMPLATE_FILE, aiohttp as card_aiohttp
     from panel_card import (
         build_card_html,
@@ -314,16 +328,16 @@ def _fmt_ts(ts: Any) -> str:
         return "未知时间"
 
 
-def _trace_sync_note(result: Any) -> str:
-    """把行迹倾向的同步结果转成一行补充说明，供 /同步资料 使用。"""
+def _sync_note(result: Any, label: str = "行迹倾向") -> str:
+    """把附加同步结果转成一行补充说明，供 /同步资料 使用。"""
     if not isinstance(result, dict) or not result:
         return ""
     if not result.get("ok"):
-        return f"\n（行迹倾向同步失败：{result.get('error') or '未知原因'}）"
+        return f"\n（{label}同步失败：{result.get('error') or '未知原因'}）"
     count = result.get("count") or 0
     if result.get("skipped"):
-        return f"\n行迹倾向已是最新（{count} 个角色）。"
-    return f"\n行迹倾向已更新（{count} 个角色）。"
+        return f"\n{label}已是最新（{count} 个角色）。"
+    return f"\n{label}已更新（{count} 个角色）。"
 
 
 def _lib_version() -> str:
@@ -378,6 +392,13 @@ class StarRailPanelPlugin(Star):
         self._trace_sync_at = read_trace_synced_at()
         self._trace_sync_last: Dict[str, Any] = {}
         self._trace_sync_failed_at = 0.0
+        # 依赖更新检查：每 5 天问一次 PyPI，只提示不安装
+        self._lib_check_task: asyncio.Task | None = None
+        self._lib_check_last: Dict[str, Any] = {}
+        # 简版面板数据：解析库不认识的角色靠它算面板
+        self._panel_sync_at = read_panel_synced_at()
+        self._panel_sync_last: Dict[str, Any] = {}
+        self._panel_sync_failed_at = 0.0
         logger.info(f"[星铁面板] 已加载，数据目录：{self._data_dir}")
 
         minutes = int(self.config.get("auto_update_minutes", 0) or 0)
@@ -389,6 +410,8 @@ class StarRailPanelPlugin(Star):
 
         if self._guide_sync_enabled():
             self._guide_sync_task = asyncio.create_task(self._first_guide_sync())
+
+        self._lib_check_task = asyncio.create_task(self._first_lib_check())
 
         self._register_web_apis()
 
@@ -625,7 +648,46 @@ class StarRailPanelPlugin(Star):
                 self._guide_sync_last["traces"] = await self._run_trace_sync(force=force)
             except Exception:
                 logger.debug("[星铁面板] 同步行迹倾向出错", exc_info=True)
+        # 简版面板的成长表同理
+        if self._guide_sync_last.get("ok") or not count_panel_chars():
+            try:
+                self._guide_sync_last["fallback"] = await self._run_fallback_sync(
+                    force=force
+                )
+            except Exception:
+                logger.debug("[星铁面板] 同步简版面板数据出错", exc_info=True)
         return self._guide_sync_last
+
+    def _fallback_sync_due(self) -> bool:
+        now = time.time()
+        if now - self._panel_sync_failed_at < 600:
+            return False
+        return now - self._panel_sync_at >= self._guide_sync_hours() * 3600
+
+    async def _run_fallback_sync(self, force: bool = False) -> Dict[str, Any]:
+        """同步简版面板需要的成长表。失败不影响正常查询。"""
+        if not force and not self._fallback_sync_due():
+            return {"ok": True, "skipped": True, "count": count_panel_chars()}
+        try:
+            result = await sync_panel_data(force=force)
+        except Exception as exc:
+            logger.warning(
+                f"[星铁面板] 同步简版面板数据出错：{type(exc).__name__}: {exc}"
+            )
+            result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "count": 0,
+            }
+        self._panel_sync_last = result or {}
+        if self._panel_sync_last.get("ok"):
+            self._panel_sync_at = time.time()
+        else:
+            self._panel_sync_failed_at = time.time()
+            logger.debug(
+                f"[星铁面板] 简版面板数据同步失败：{self._panel_sync_last.get('error')}"
+            )
+        return self._panel_sync_last
 
     def _trace_sync_due(self) -> bool:
         now = time.time()
@@ -678,11 +740,29 @@ class StarRailPanelPlugin(Star):
             return
         # 上次同步还在有效期内且有文件，就不用再拉
         if not self._guide_sync_due() and count_auto_guides():
-            # 机制卡不用重拉，但行迹倾向可能是这次升级才加的，缺就补一次
+            # 机制卡不用重拉，但行迹倾向/简版面板数据可能是这次升级才加的，
+            # 缺就补一次
             if not count_traces():
                 await self._run_trace_sync()
+            if not count_panel_chars():
+                await self._run_fallback_sync()
             return
         await self._run_guide_sync()
+
+    async def _first_lib_check(self) -> None:
+        """启动后延迟检查依赖版本，避开插件加载和机制卡同步。"""
+        await asyncio.sleep(20)
+        await self._run_lib_check()
+
+    async def _run_lib_check(self, force: bool = False) -> Dict[str, Any]:
+        """问一次 PyPI 有没有新版解析库。失败不影响任何查询。"""
+        try:
+            result = await check_lib_updates(force=force, days=LIB_CHECK_DAYS)
+        except Exception as exc:
+            logger.debug(f"[星铁面板] 检查依赖更新出错：{type(exc).__name__}: {exc}")
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        self._lib_check_last = result or {}
+        return self._lib_check_last
 
     @filter.llm_tool(name="query_character_guide")
     async def query_character_guide(self, event: AstrMessageEvent, character: str):
@@ -776,14 +856,16 @@ class StarRailPanelPlugin(Star):
             yield event.plain_result(
                 f"同步失败：{result.get('error') or '未知原因'}\n"
                 "如果是一直失败，多半是服务器访问不了 GitHub / jsDelivr。"
-                + _trace_sync_note(result.get("traces"))
+                + _sync_note(result.get("traces"))
+                + _sync_note(result.get("fallback"), "简版面板数据")
             )
             return
         version = str(result.get("version") or "")[:8] or "未知"
         if result.get("skipped"):
             yield event.plain_result(
                 f"资料已是最新（版本 {version}），无需更新。"
-                + _trace_sync_note(result.get("traces"))
+                + _sync_note(result.get("traces"))
+                + _sync_note(result.get("fallback"), "简版面板数据")
             )
             return
         yield event.plain_result(
@@ -791,6 +873,37 @@ class StarRailPanelPlugin(Star):
             f"版本 {version}，耗时 {result.get('elapsed')} 秒。"
             + _trace_sync_note(result.get("traces"))
             + "\n用 /角色资料 <角色名> 可以直接查看。"
+        )
+
+    @filter.command("检查更新", alias={"检查依赖", "库更新"})
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    async def check_library_command(self, event: AstrMessageEvent):
+        """管理员：检查解析库 starrail_damage_cal 有没有新版本。
+
+        插件默认每 5 天自动查一次，这里可以立刻查。
+        """
+        yield event.plain_result("正在检查解析库版本…")
+        result = await self._run_lib_check(force=True)
+        if not result.get("ok"):
+            yield event.plain_result(
+                f"检查失败：{result.get('error') or '未知原因'}\n"
+                f"当前状态：{lib_summary()}"
+            )
+            return
+
+        current = str(result.get("installed") or "未安装")
+        latest = str(result.get("latest") or "未知")
+        if not result.get("update"):
+            yield event.plain_result(f"解析库已是最新：{current}（PyPI {latest}）。")
+            return
+
+        yield event.plain_result(
+            f"有新版本：{current} → {latest}\n"
+            "升级后新角色才能算出完整面板（现在只能给简版）。\n\n"
+            "升级方式：\n"
+            "1. 普通部署：python -m pip install -U starrail_damage_cal，然后重启 AstrBot\n"
+            "2. Docker：改 requirements.txt 里的版本号，重建镜像后重启容器\n"
+            "（插件不会自动安装依赖，避免改动你的运行环境）"
         )
 
     # ------------------------------------------------------------------
@@ -2083,6 +2196,32 @@ class StarRailPanelPlugin(Star):
             ),
         )
 
+        try:
+            panel_chars = count_panel_chars()
+        except Exception:
+            panel_chars = 0
+        panel_at = read_panel_synced_at() if panel_chars else 0.0
+        add(
+            "简版面板数据",
+            panel_chars > 0,
+            (
+                f"{panel_chars} 个角色（同步于 {_fmt_ts(panel_at)}）"
+                if panel_chars
+                else "尚未同步，解析库不认识的新角色无法出卡"
+            ),
+        )
+
+        lib_state = {}
+        try:
+            lib_state = lib_detail()
+        except Exception:
+            lib_state = {}
+        add(
+            "解析库版本",
+            not lib_state.get("update"),
+            lib_summary(),
+        )
+
         render_fn = getattr(self, "html_render", None)
         add(
             "html_render",
@@ -2189,6 +2328,7 @@ class StarRailPanelPlugin(Star):
             self._precache_task,
             self._maintenance_task,
             self._guide_sync_task,
+            self._lib_check_task,
             *self._refresh_tasks.values(),
         ):
             if task and not task.done():

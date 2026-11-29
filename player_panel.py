@@ -82,6 +82,14 @@ except ImportError:
     except Exception:  # noqa: BLE001
         get_trace_hint = None  # type: ignore[assignment]
 
+try:  # 解析库没收录的角色，用成长表自算简版面板（可选能力）
+    from .fallback_panel import build_simple_panel
+except ImportError:
+    try:
+        from fallback_panel import build_simple_panel
+    except Exception:  # noqa: BLE001
+        build_simple_panel = None  # type: ignore[assignment]
+
 
 # 属性伤害的中文名。库里的角色属性是英文，这里做一次翻译。
 ELEMENT_CN = {
@@ -336,21 +344,23 @@ def _known_avatar_ids() -> frozenset:
     return frozenset(k for k in avatarId2Name if k in avatarId2DamageType)
 
 
-def _drop_unknown_avatars(mihomo_data: Any) -> List[str]:
-    """剔除解析库不认识的角色，返回被剔除的 avatarId 列表。
+def _drop_unknown_avatars(mihomo_data: Any) -> tuple[List[str], List[Any]]:
+    """剔除解析库不认识的角色。
 
-    库的数据表更新慢于游戏，新角色出现时 api_to_dict 会整体 KeyError，
-    这里先过滤掉不认识的，剩下的角色照常解析。
+    返回 (被剔除的 avatarId 列表, 对应的原始对象)。库的数据表更新慢于游戏，
+    新角色出现时 api_to_dict 会整体 KeyError，这里先过滤掉不认识的，
+    剩下的角色照常解析；被剔除的角色交给简版面板兜底。
     """
     known = _known_avatar_ids()
     if not known:
-        return []
+        return [], []
 
     detail = getattr(mihomo_data, "detailInfo", None)
     if detail is None:
-        return []
+        return [], []
 
     dropped: List[str] = []
+    dropped_raw: List[Any] = []
     for field in ("avatarDetailList", "assistAvatarList"):
         avatars = getattr(detail, field, None) or []
         keep = []
@@ -360,12 +370,13 @@ def _drop_unknown_avatars(mihomo_data: Any) -> List[str]:
                 keep.append(avatar)
             else:
                 dropped.append(avatar_id)
+                dropped_raw.append(avatar)
         try:
             setattr(detail, field, keep)
         except Exception:
-            return []
+            return [], []
 
-    return dropped
+    return dropped, dropped_raw
 
 
 async def query_player(uid: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -395,17 +406,37 @@ async def query_player(uid: str, force_refresh: bool = False) -> Dict[str, Any]:
     except KeyError:
         # 解析库的角色表里还没有这个玩家展示柜里的新角色时，整批解析会直接
         # KeyError。把不认识的角色剔除后重试一次，别让一个角色毁掉整次查询。
-        dropped = _drop_unknown_avatars(mihomo_data)
+        dropped, dropped_raw = _drop_unknown_avatars(mihomo_data)
         if not dropped:
             raise PlayerQueryError(
                 "解析库不认识这个展示柜里的角色，暂时查不了。\n"
                 "可以试试升级依赖：python -m pip install -U starrail_damage_cal"
             ) from None
-        for avatar_id in dropped:
-            errors.append(
-                {"id": avatar_id, "error": "解析库尚未收录该角色，已跳过"}
-            )
         char_id_list, char_data = await api_to_dict(mihomo_raw=mihomo_data)
+
+        # 库不认识的角色还能救：用成长表 + 原始数据算一份简版面板
+        for avatar in dropped_raw:
+            panel = None
+            if build_simple_panel is not None:
+                try:
+                    panel = await build_simple_panel(avatar)
+                except Exception as exc:
+                    logger.debug(
+                        f"[星铁面板] 简版面板计算失败：{type(exc).__name__}: {exc}"
+                    )
+            avatar_id = str(getattr(avatar, "avatarId", ""))
+            if panel:
+                characters.append(panel)
+                errors.append(
+                    {
+                        "id": avatar_id,
+                        "error": "解析库未收录，已用简版面板估算（不含条件类套装效果）",
+                    }
+                )
+            else:
+                errors.append(
+                    {"id": avatar_id, "error": "解析库尚未收录，且缺少成长数据，已跳过"}
+                )
 
     for cid in char_id_list:
         try:
@@ -458,8 +489,10 @@ def _fmt_time(ts: Any) -> str:
 
 def format_character_panel(panel: Dict[str, Any]) -> str:
     """单个角色的面板文本。"""
+    tag = "（简版）" if panel.get("simplified") else ""
     lines = [
-        f"● {panel['name']}  Lv{panel['level']}  命座{panel['rank']}  {panel['element']}属性",
+        f"● {panel['name']}{tag}  Lv{panel['level']}  命座{panel['rank']}  "
+        f"{panel['element']}属性",
         f"  光锥  {panel['weapon_name']}  Lv{panel['weapon_level']}  叠影{panel['weapon_rank']}",
         f"  生命 {_num(panel['hp'])}   攻击 {_num(panel['attack'])}   "
         f"防御 {_num(panel['defence'])}   速度 {panel['speed']:.1f}",
@@ -548,6 +581,11 @@ def format_player_report(result: Dict[str, Any]) -> str:
         lines.append("")
 
     lines.append("说明：面板已含光锥基础属性和遗器词条，未计入光锥技能效果。")
+    if any(panel.get("simplified") for panel in chars):
+        lines.append(
+            "标「简版」的角色解析库还没收录，数值按成长表估算，"
+            "不含条件类套装效果，与游戏内可能略有差异。"
+        )
     return "\n".join(lines)
 
 
@@ -695,8 +733,9 @@ def build_llm_summary(result: Dict[str, Any], max_chars: int = 4000) -> str:
     ]
 
     for c in chars:
+        name = f"{c['name']}（简版估算）" if c.get("simplified") else c["name"]
         parts = [
-            f"{c['name']} Lv{c['level']} 命座{c['rank']} {c['element']}属性",
+            f"{name} Lv{c['level']} 命座{c['rank']} {c['element']}属性",
             f"光锥「{c['weapon_name']}」叠影{c['weapon_rank']}",
             (
                 f"攻击{c['attack']:.0f} 生命{c['hp']:.0f} "

@@ -328,6 +328,8 @@ def build_card_data(panel: Dict[str, Any], uid: str, nickname: str) -> Dict[str,
         "name": panel.get("name", ""),
         "level": panel.get("level", 0),
         "rank": panel.get("rank", 0),
+        # 解析库没收录的角色走简版面板，卡片上要标出来
+        "simplified": bool(panel.get("simplified")),
         "element": element,
         "accent": accent,
         "accent_soft": accent_soft,

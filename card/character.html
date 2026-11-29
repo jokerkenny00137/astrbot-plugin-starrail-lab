@@ -110,6 +110,18 @@
     letter-spacing: .5px;
     text-shadow: 0 2px 10px rgba(0, 0, 0, .55);
   }
+  .portrait .cname .simple-tag {
+    margin-left: 8px;
+    padding: 2px 7px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 210, 120, .55);
+    background: rgba(255, 210, 120, .16);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: #ffd27a;
+    vertical-align: middle;
+  }
   .portrait .csub {
     margin-top: 5px;
     display: flex;
@@ -391,7 +403,7 @@
       <div class="glow"></div>
       {% if avatar_url %}<img src="{{ avatar_url }}" alt="" data-alt="{{ avatar_url_alt }}" onerror="if(this.dataset.alt){this.src=this.dataset.alt;this.dataset.alt=''}else{this.style.visibility='hidden'}">{% endif %}
       <div class="meta">
-        <div class="cname">{{ name }}</div>
+        <div class="cname">{{ name }}{% if simplified %}<span class="simple-tag">简版估算</span>{% endif %}</div>
         <div class="csub">
           <span class="lv">Lv.{{ level }}</span>
           <span>命座 {{ rank }}</span>
